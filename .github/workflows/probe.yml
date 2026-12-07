@@ -1,0 +1,14 @@
+name: Rule Insights CI probe
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+permissions:
+  contents: read
+jobs:
+  ci-gate:
+    name: ci-gate
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Synthetic CI gate for the isolated Rule Insights experiment"
