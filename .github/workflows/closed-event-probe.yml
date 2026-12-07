@@ -1,0 +1,30 @@
+name: Pull request closed event probe
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  closed-event-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Record safe event fields
+        shell: bash
+        run: |
+          jq -c --arg event_name "$GITHUB_EVENT_NAME" --arg ref "$GITHUB_REF" --arg sha "$GITHUB_SHA" '
+            {
+              event_name: $event_name,
+              github_ref: $ref,
+              github_sha: $sha,
+              action,
+              sender: .sender.login,
+              sender_type: .sender.type,
+              pr_keys: (.pull_request | keys),
+              pr: (.pull_request | {
+                number, state, merged, merged_at, merge_commit_sha,
+                head_sha: .head.sha, base_ref: .base.ref, base_sha: .base.sha,
+                merged_by: .merged_by.login
+              })
+            }
+          ' "$GITHUB_EVENT_PATH"
