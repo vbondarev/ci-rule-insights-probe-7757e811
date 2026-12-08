@@ -1,0 +1,929 @@
+name: Build and Test
+
+on:
+  push:
+    branches: [ develop, main ]
+  pull_request:
+    types: [ opened, edited, reopened, synchronize ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  classify-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      ci_path: ${{ steps.classify.outputs.ci_path }}
+      diff_base_sha: ${{ steps.classify.outputs.diff_base_sha }}
+      diff_head_sha: ${{ steps.classify.outputs.diff_head_sha }}
+      reason: ${{ steps.classify.outputs.reason }}
+      reuse_eligible: ${{ steps.snapshot.outputs.eligible }}
+      snapshot: ${{ steps.snapshot.outputs.digest }}
+
+    steps:
+      - name: Checkout classified ref
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify changed files
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          PUSH_AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          diff_base_sha=""
+          diff_head_sha=""
+          changed_paths=()
+
+          commit_exists() {
+            git cat-file -e "$1^{commit}" 2>/dev/null
+          }
+
+          is_whitelisted() {
+            case "$1" in
+              *.md|README.md|ROADMAP.md|AGENTS.md|docs/*|.github/ISSUE_TEMPLATE/*|.github/copilot-instructions.md|.github/instructions/*|.github/pull_request_template.md|.agents/skills/README.md|.agents/skills/trade-system-discovery/SKILL.md|.agents/skills/trade-system-delivery/SKILL.md|.agents/skills/trade-system-pr-review/SKILL.md)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          emit_route() {
+            local ci_path="$1"
+            local reason="$2"
+
+            {
+              printf 'ci_path=%s\n' "$ci_path"
+              printf 'diff_base_sha=%s\n' "$diff_base_sha"
+              printf 'diff_head_sha=%s\n' "$diff_head_sha"
+              printf 'reason=%s\n' "$reason"
+            } >> "$GITHUB_OUTPUT"
+
+            {
+              echo "## CI path selection"
+              echo "- Event: \`$EVENT_NAME\`"
+              case "$EVENT_NAME" in
+                pull_request)
+                  echo "- Event base SHA: \`$PR_BASE_SHA\`"
+                  echo "- Event head SHA: \`$PR_HEAD_SHA\`"
+                  ;;
+                push)
+                  echo "- Event before SHA: \`$PUSH_BEFORE_SHA\`"
+                  echo "- Event after SHA: \`$PUSH_AFTER_SHA\`"
+                  ;;
+              esac
+              echo "- Selected path: \`$ci_path\`"
+              echo "- Reason: $reason"
+              if [[ -n "$diff_base_sha" && -n "$diff_head_sha" ]]; then
+                echo "- Diff range: \`$diff_base_sha..$diff_head_sha\`"
+              fi
+              echo "### Changed files"
+              if (( ${#changed_paths[@]} == 0 )); then
+                echo "- No classified paths."
+              else
+                for changed_path in "${changed_paths[@]}"; do
+                  printf -- '- `%q`\n' "$changed_path"
+                done
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          select_full() {
+            diff_base_sha=""
+            diff_head_sha=""
+            emit_route full "$1"
+            exit 0
+          }
+
+          case "$EVENT_NAME" in
+            pull_request)
+              if [[ -z "$PR_BASE_SHA" || -z "$PR_HEAD_SHA" ]]; then
+                select_full "Pull request event did not provide both revision SHAs."
+              fi
+              if ! commit_exists "$PR_BASE_SHA" || ! commit_exists "$PR_HEAD_SHA"; then
+                select_full "Pull request revision is unavailable in the checkout."
+              fi
+              if ! diff_base_sha="$(git merge-base "$PR_BASE_SHA" "$PR_HEAD_SHA")"; then
+                select_full "Unable to calculate the pull request merge base."
+              fi
+              diff_head_sha="$PR_HEAD_SHA"
+              ;;
+            push)
+              if [[ -z "$PUSH_BEFORE_SHA" || -z "$PUSH_AFTER_SHA" || "$PUSH_BEFORE_SHA" =~ ^0+$ ]]; then
+                select_full "Push event does not provide a trusted before/after range."
+              fi
+              if ! commit_exists "$PUSH_BEFORE_SHA" || ! commit_exists "$PUSH_AFTER_SHA"; then
+                select_full "Push revision is unavailable in the checkout."
+              fi
+              diff_base_sha="$PUSH_BEFORE_SHA"
+              diff_head_sha="$PUSH_AFTER_SHA"
+              ;;
+            workflow_dispatch)
+              select_full "workflow_dispatch has no trusted diff range."
+              ;;
+            *)
+              select_full "Unsupported event type."
+              ;;
+          esac
+
+          changed_paths_file="$RUNNER_TEMP/changed-paths"
+          if ! git diff --no-renames --name-only -z "$diff_base_sha" "$diff_head_sha" > "$changed_paths_file"; then
+            select_full "Unable to calculate the changed-file list."
+          fi
+
+          while IFS= read -r -d '' changed_path; do
+            changed_paths+=("$changed_path")
+          done < "$changed_paths_file"
+
+          if (( ${#changed_paths[@]} == 0 )); then
+            select_full "The changed-file range is empty."
+          fi
+
+          for changed_path in "${changed_paths[@]}"; do
+            if ! is_whitelisted "$changed_path"; then
+              emit_route full "At least one changed path is outside the documentation/instructions whitelist."
+              exit 0
+            fi
+          done
+
+          emit_route docs "All changed paths are in the documentation/instructions whitelist."
+
+      - name: Identify the pull request snapshot
+        id: snapshot
+        if: github.event_name == 'pull_request'
+        env:
+          CI_PATH: ${{ steps.classify.outputs.ci_path }}
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          import re
+
+          try:
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              pr = event["pull_request"]
+              repo_id, number = event["repository"]["id"], pr["number"]
+              head, base = pr["head"]["sha"], pr["base"]["sha"]
+              base_ref, merge = pr["base"]["ref"], os.environ["GITHUB_SHA"]
+          except (OSError, ValueError, TypeError, KeyError):
+              print("Incomplete pull request snapshot; using normal CI.")
+              raise SystemExit(0)
+          ci_path = os.environ["CI_PATH"]
+          changes = event.get("changes")
+          eligible = (
+              event.get("action") == "edited"
+              and isinstance(changes, dict) and changes.keys() == {"body"}
+              and isinstance(changes["body"], dict) and "from" in changes["body"]
+              and isinstance(changes["body"]["from"], (str, type(None)))
+              and "body" in pr and isinstance(pr["body"], (str, type(None)))
+              and changes["body"]["from"] != pr["body"]
+          )
+          if (
+              type(repo_id) is not int or repo_id < 1
+              or type(number) is not int or number < 1
+              or not isinstance(base_ref, str) or not base_ref
+              or os.environ["GITHUB_REF"] != f"refs/pull/{number}/merge"
+              or ci_path not in {"docs", "full"}
+              or not all(isinstance(s, str) and re.fullmatch(r"[0-9a-f]{40}", s)
+                         for s in (head, base, merge))
+          ):
+              print("Invalid pull request snapshot; using normal CI.")
+              raise SystemExit(0)
+          payload = [1, repo_id, number, head, base_ref, base, merge, ci_path]
+          digest = sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              print(f"digest={digest}", file=output)
+              print(f"eligible={'true' if eligible else 'false'}", file=output)
+          PY
+
+      - name: PR snapshot v1 ${{ steps.snapshot.outputs.digest }}
+        if: steps.snapshot.outputs.digest != ''
+        run: echo "Pull request snapshot recorded."
+
+  pr-ci-reuse:
+    runs-on: ubuntu-latest
+    needs: classify-changes
+    if: needs['classify-changes'].outputs.reuse_eligible == 'true'
+    permissions:
+      actions: read
+    outputs:
+      snapshot: ${{ steps.lookup.outputs.snapshot }}
+      source_run: ${{ steps.lookup.outputs.source_run }}
+      source_attempt: ${{ steps.lookup.outputs.source_attempt }}
+      reason: ${{ steps.lookup.outputs.reason }}
+    steps:
+      - name: Find a completed CI attempt for this snapshot
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          SNAPSHOT: ${{ needs['classify-changes'].outputs.snapshot }}
+          CI_PATH: ${{ needs['classify-changes'].outputs.ci_path }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          from time import monotonic
+          from urllib.parse import urlencode
+          from urllib.request import Request, urlopen
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          root = f"https://api.github.com/repos/{repo}/actions"
+          run_number = int(os.environ["GITHUB_RUN_NUMBER"])
+          snapshot = os.environ["SNAPSHOT"]
+          head = os.environ["PR_HEAD"]
+          required = {"classify-changes", "agent-assets-validation", "ci-gate"}
+          if os.environ["CI_PATH"] == "docs":
+              required.add("docs-validation")
+          else:
+              required.update({
+                  "Backend · Build, Tests & Coverage",
+                  "Frontend · Build & Checks",
+                  "Full stack · Containers & E2E (PR)",
+              })
+          deadline = monotonic() + 25
+
+          def api_pages(path, key, **filters):
+              page = 1
+              while True:
+                  remaining = deadline - monotonic()
+                  if remaining <= 0:
+                      raise TimeoutError
+                  query = urlencode({**filters, "per_page": 100, "page": page})
+                  request = Request(f"{root}/{path}?{query}", headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  })
+                  with urlopen(request, timeout=min(remaining, 5)) as response:
+                      data = json.load(response)
+                      next_page = 'rel="next"' in response.headers.get("Link", "")
+                  items = data[key]
+                  if not isinstance(items, list):
+                      raise ValueError("Unexpected GitHub API response")
+                  yield from items
+                  if not next_page:
+                      return
+                  page += 1
+
+          def matches(run_id, attempt):
+              jobs = list(api_pages(f"runs/{run_id}/attempts/{attempt}/jobs", "jobs"))
+              applicable = [job for job in jobs if job["name"] in required]
+              by_name = {job["name"]: job for job in applicable}
+              if required != by_name.keys() or len(applicable) != len(required):
+                  return False
+              for job in applicable:
+                  if (
+                      job["run_id"] != run_id or job["run_attempt"] != attempt
+                      or job["head_sha"] != head or job["status"] != "completed"
+                      or job["conclusion"] != "success"
+                  ):
+                      return False
+              marker = f"PR snapshot v1 {snapshot}"
+              steps = [step for step in by_name["classify-changes"]["steps"]
+                       if step["name"] == marker]
+              return len(steps) == 1 and steps[0]["conclusion"] == "success"
+
+          def find_source():
+              # Серверный фильтр по статусу может пропустить завершённый успешный прогон, если запуски пересекаются по времени.
+              for run in api_pages("workflows/build.yml/runs", "workflow_runs",
+                                   event="pull_request", head_sha=head):
+                  if (
+                      run["run_number"] >= run_number or run["event"] != "pull_request"
+                      or run["path"] != ".github/workflows/build.yml"
+                      or run["head_sha"] != head or run["status"] != "completed"
+                      or run["conclusion"] != "success"
+                  ):
+                      continue
+                  run_id, attempt = run["id"], run["run_attempt"]
+                  if type(run_id) is int and run_id > 0 and type(attempt) is int and attempt > 0:
+                      if matches(run_id, attempt):
+                          return run_id, attempt
+              return None
+
+          try:
+              proof = find_source()
+              reason = "verified prior attempt" if proof else "no applicable completed successful attempt"
+          except (OSError, ValueError, KeyError, TypeError):
+              proof = None
+              reason = "lookup API error, timeout or incomplete response"
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              if proof:
+                  print(f"snapshot={snapshot}", file=output)
+                  print(f"source_run={proof[0]}", file=output)
+                  print(f"source_attempt={proof[1]}", file=output)
+              print(f"reason={reason}", file=output)
+          PY
+
+  post-merge-e2e-reuse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    needs: classify-changes
+    if: >-
+      github.event_name == 'push' &&
+      needs['classify-changes'].outputs.ci_path == 'full'
+    permissions:
+      contents: read
+      pull-requests: read
+      actions: read
+    outputs:
+      verified: ${{ steps.lookup.outputs.verified }}
+      ref: ${{ steps.lookup.outputs.ref }}
+      before: ${{ steps.lookup.outputs.before }}
+      after: ${{ steps.lookup.outputs.after }}
+      activity_id: ${{ steps.lookup.outputs.activity_id }}
+      pr: ${{ steps.lookup.outputs.pr }}
+      source_run: ${{ steps.lookup.outputs.source_run }}
+      source_attempt: ${{ steps.lookup.outputs.source_attempt }}
+      tree: ${{ steps.lookup.outputs.tree }}
+      reason: ${{ steps.lookup.outputs.reason }}
+    steps:
+      - name: Find equivalent PR E2E for the current push
+        id: lookup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROTECTED_BRANCH: main
+          PROTECTED_RULESET_ID: '28978589'
+          PROTECTED_RULESET_UPDATED_AT: '2026-12-08T00:30:56.245Z'
+        run: |
+          python3 - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          from pathlib import Path
+          import re
+          from secrets import token_hex
+          from time import monotonic, sleep
+          from urllib.parse import parse_qsl, urlencode, urlsplit
+          from urllib.request import Request, urlopen
+
+          WORKFLOW = ".github/workflows/build.yml"
+          E2E_JOB = "Full stack · Containers & E2E (PR)"
+
+          class NoProof(Exception):
+              pass
+
+          def is_positive_int(value):
+              return type(value) is int and value > 0
+
+          def is_sha(value):
+              return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}", value)) and value != "0" * 40
+
+          def timestamp(value):
+              result = datetime.fromisoformat(value)
+              if result.tzinfo is None:
+                  raise ValueError("Timestamp has no timezone")
+              return result.astimezone(timezone.utc)
+
+          class Api:
+              def __init__(self, repository, repo_id):
+                  self.repo_path = f"/repos/{repository}"
+                  self.id_path = f"/repositories/{repo_id}"
+                  self.deadline = monotonic() + 25
+
+              def request(self, url, fresh=False):
+                  remaining = self.deadline - monotonic()
+                  if remaining <= 0:
+                      raise TimeoutError
+                  if fresh:
+                      # Публичный CDN может вернуть прежнюю редакцию даже при Cache-Control: no-cache.
+                      parts = urlsplit(url)
+                      query = [(key, value) for key, value in parse_qsl(parts.query) if key != "proof_nonce"]
+                      url = parts._replace(query=urlencode([*query, ("proof_nonce", token_hex(12))])).geturl()
+                  request = Request(url, headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                      "Cache-Control": "no-cache, no-store, max-age=0",
+                      "Pragma": "no-cache",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  })
+                  with urlopen(request, timeout=min(remaining, 5)) as response:
+                      if fresh and int(response.headers.get("Age", "0")) != 0:
+                          raise NoProof("cached branch protection metadata")
+                      return json.load(response), response.headers.get("Link", "")
+
+              def get(self, path, fresh=False):
+                  return self.request(f"https://api.github.com{self.repo_path}/{path}", fresh)[0]
+
+              def items(self, path, key=None, fresh=False, **params):
+                  endpoint = f"{self.repo_path}/{path}"
+                  url = f"https://api.github.com{endpoint}?{urlencode(dict(per_page=100, **params))}"
+                  visited = set()
+                  while url:
+                      if url in visited:
+                          raise ValueError("Repeated GitHub API page")
+                      visited.add(url)
+                      payload, link = self.request(url, fresh)
+                      items = payload[key] if key else payload
+                      if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                          raise ValueError("Unexpected GitHub API page")
+                      next_pages = re.findall(r'<([^<>]+)>;\s*rel="next"', link)
+                      if len(next_pages) > 1 or ('rel="next"' in link and not next_pages):
+                          raise ValueError("Ambiguous GitHub API next page")
+                      next_url = next_pages[0] if next_pages else None
+                      if next_url:
+                          target = urlsplit(next_url)
+                          if (target.scheme != "https" or target.netloc != "api.github.com"
+                              or target.path not in (endpoint, f"{self.id_path}/{path}") or target.fragment):
+                              raise ValueError("Unexpected GitHub API next page")
+                      yield from items
+                      url = next_url
+
+          def branch_protection(api, ref):
+              branch = os.environ["PROTECTED_BRANCH"]
+              ruleset_id = int(os.environ["PROTECTED_RULESET_ID"])
+              expected = timestamp(os.environ["PROTECTED_RULESET_UPDATED_AT"])
+              ruleset = api.get(f"rulesets/{ruleset_id}", fresh=True)
+              if (ruleset["id"] != ruleset_id or ruleset["target"] != "branch"
+                  or ruleset["enforcement"] != "active" or timestamp(ruleset["updated_at"]) != expected
+                  or ruleset["conditions"]["ref_name"] != {"include": [ref], "exclude": []}
+                  or ruleset.get("bypass_actors", []) != []):
+                  raise NoProof("branch ruleset no longer matches the verified revision")
+              active = {
+                  rule["type"] for rule in api.items(f"rules/branches/{branch}", fresh=True)
+                  if rule["ruleset_id"] == ruleset_id
+              }
+              if not {"non_fast_forward", "deletion"} <= active:
+                  raise NoProof("branch protection cannot prevent a repeated transition")
+              return expected
+
+          def find_activity(api, ref, before, after, run_created, revision):
+              earliest = run_created - timedelta(minutes=2)
+              # Сначала читаем окно целиком, включая все записи с временем его нижней границы.
+              for retry in range(3):
+                  matching = []
+                  previous = None
+                  for entry in api.items("activity", ref=ref, direction="desc", time_period="day"):
+                      when = timestamp(entry["timestamp"])
+                      if previous is not None and when > previous:
+                          raise NoProof("repository activity is not time-ordered")
+                      previous = when
+                      if when < earliest:
+                          break
+                      if (entry["ref"], entry["before"], entry["after"]) == (ref, before, after):
+                          matching.append((entry, when))
+                  if matching:
+                      if len(matching) != 1:
+                          raise NoProof("ambiguous repository activity")
+                      entry, when = matching[0]
+                      if (when > run_created
+                          or when.replace(microsecond=0) <= revision.replace(microsecond=0)
+                          or not is_positive_int(entry["id"])):
+                          raise NoProof("repository activity does not match this push and ruleset revision")
+                      if entry["activity_type"] != "pr_merge":
+                          raise NoProof("repository activity is not a PR merge")
+                      return entry["id"], when
+                  if retry < 2 and api.deadline - monotonic() > 2:
+                      sleep(1)
+                  else:
+                      break
+              raise NoProof("repository activity not found for this push")
+
+          def find_pull_request(api, repo_id, branch, after):
+              def matches(pr):
+                  return (pr["state"] == "closed" and pr.get("merged_at") is not None
+                          and pr["merge_commit_sha"] == after and pr["base"]["ref"] == branch
+                          and pr["base"]["repo"]["id"] == repo_id)
+
+              numbers = [pr["number"] for pr in api.items(f"commits/{after}/pulls") if matches(pr)]
+              if len(numbers) != 1 or not is_positive_int(numbers[0]):
+                  raise NoProof("merged pull request is missing or ambiguous")
+              pr = api.get(f"pulls/{numbers[0]}")
+              if not matches(pr) or pr["merged"] is not True or pr["number"] != numbers[0] or not is_sha(pr["head"]["sha"]):
+                  raise NoProof("merged pull request metadata does not match")
+              return pr["number"], pr["head"]["sha"]
+
+          def attempt_tree(api, run_id, attempt, head, marker, merged_at):
+              names = (E2E_JOB, "ci-gate")
+              jobs = [
+                  job for job in api.items(f"actions/runs/{run_id}/attempts/{attempt}/jobs", "jobs")
+                  if job["name"] in names
+              ]
+              if len(jobs) != 2 or {job["name"] for job in jobs} != set(names):
+                  return None
+              for job in jobs:
+                  if (job["run_id"] != run_id or job["run_attempt"] != attempt or job["head_sha"] != head
+                      or job["status"] != "completed" or job["conclusion"] != "success"
+                      or timestamp(job["completed_at"]) > merged_at):
+                      return None
+              e2e = next(job for job in jobs if job["name"] == E2E_JOB)
+              proof_steps = [step for step in e2e["steps"] if step["name"].startswith("PR E2E tree v1")]
+              if len(proof_steps) != 1 or proof_steps[0]["conclusion"] != "success":
+                  return None
+              match = re.fullmatch(re.escape(marker) + r" ([0-9a-f]{40}) ([0-9a-f]{40})", proof_steps[0]["name"])
+              if not match or not all(is_sha(value) for value in match.groups()):
+                  return None
+              return match.groups()
+
+          def find_attempt(api, current_run, repo_id, pr, branch, head, merged_at, target_tree):
+              marker = f"PR E2E tree v1 {repo_id} {pr} {branch} {head}"
+              for run in api.items("actions/workflows/build.yml/runs", "workflow_runs",
+                                   event="pull_request", head_sha=head):
+                  if (run["workflow_id"] != current_run["workflow_id"] or run["path"] != WORKFLOW
+                      or run["event"] != "pull_request" or run["head_sha"] != head
+                      or run["repository"]["id"] != repo_id or run["run_number"] >= current_run["run_number"]
+                      or not is_positive_int(run["id"]) or not is_positive_int(run["run_attempt"])):
+                      continue
+                  # Rerun или правка описания могли пропустить E2E. Ищем исходную попытку.
+                  for attempt in range(run["run_attempt"], 0, -1):
+                      proof = attempt_tree(api, run["id"], attempt, head, marker, merged_at)
+                      if proof and proof[1] == target_tree:
+                          checkout = api.get(f"git/commits/{proof[0]}")
+                          if (checkout["sha"] == proof[0] and checkout["tree"]["sha"] == target_tree):
+                              return run["id"], attempt
+              raise NoProof("no successful PR E2E attempt on the pushed tree")
+
+          def find_proof():
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              repo = os.environ["GITHUB_REPOSITORY"]
+              repo_id = int(os.environ["GITHUB_REPOSITORY_ID"])
+              run_id = int(os.environ["GITHUB_RUN_ID"])
+              branch = os.environ["PROTECTED_BRANCH"]
+              ref = f"refs/heads/{branch}"
+              before, after = event["before"], event["after"]
+              if (os.environ["GITHUB_EVENT_NAME"] != "push" or event["ref"] != ref
+                  or os.environ["GITHUB_REF"] != ref or os.environ["GITHUB_SHA"] != after
+                  or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo)
+                  or event["repository"]["id"] != repo_id or event["repository"]["full_name"] != repo
+                  or not is_positive_int(repo_id) or not is_positive_int(run_id)
+                  or not is_sha(before) or not is_sha(after) or before == after
+                  or any(event[field] is not False for field in ("created", "deleted", "forced"))):
+                  raise NoProof("push is not eligible for E2E reuse")
+
+              api = Api(repo, repo_id)
+              current_run = api.get(f"actions/runs/{run_id}")
+              if (current_run["id"] != run_id or current_run["event"] != "push"
+                  or current_run["head_sha"] != after or current_run["head_branch"] != branch
+                  or current_run["path"] != WORKFLOW or current_run["repository"]["id"] != repo_id
+                  or not is_positive_int(current_run["run_number"])
+                  or not is_positive_int(current_run["workflow_id"])):
+                  raise NoProof("original push workflow run does not match the event")
+              revision = branch_protection(api, ref)
+              activity_id, when = find_activity(api, ref, before, after, timestamp(current_run["created_at"]), revision)
+              pr, head = find_pull_request(api, repo_id, branch, after)
+              commit = api.get(f"git/commits/{after}")
+              tree = commit["tree"]["sha"]
+              if commit["sha"] != after or not is_sha(tree):
+                  raise NoProof("pushed commit tree cannot be verified")
+              source_run, source_attempt = find_attempt(api, current_run, repo_id, pr, branch, head, when, tree)
+              branch_protection(api, ref)
+              return {
+                  "verified": "true", "ref": ref, "before": before, "after": after, "activity_id": activity_id,
+                  "pr": pr, "source_run": source_run, "source_attempt": source_attempt, "tree": tree,
+              }
+
+          try:
+              proof = find_proof()
+              reason = "verified same tree in a completed PR E2E attempt"
+          except NoProof as error:
+              proof = {}
+              reason = str(error)
+          except (OSError, ValueError, KeyError, TypeError, AttributeError):
+              proof = {}
+              reason = "GitHub API unavailable or incomplete, invalid proof metadata, or lookup timeout"
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              for key, value in proof.items():
+                  print(f"{key}={value}", file=output)
+              print(f"reason={reason}", file=output)
+          PY
+
+  docs-validation:
+    runs-on: ubuntu-latest
+    needs: [classify-changes, pr-ci-reuse]
+    if: >-
+      !cancelled() && needs['classify-changes'].result == 'success' &&
+      needs['classify-changes'].outputs.ci_path == 'docs' &&
+      !(needs['pr-ci-reuse'].result == 'success' &&
+      needs['pr-ci-reuse'].outputs.source_run != '' &&
+      needs['pr-ci-reuse'].outputs.source_attempt != '' &&
+      needs['pr-ci-reuse'].outputs.snapshot == needs['classify-changes'].outputs.snapshot)
+
+    steps:
+      - name: Run synthetic prerequisite
+        run: echo "Controlled synthetic prerequisite"
+
+  agent-assets-validation:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Run synthetic prerequisite
+        run: echo "Controlled synthetic prerequisite"
+
+  pr-workflow-validation:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions: {}
+    outputs:
+      body_digest: ${{ steps.validate.outputs.body_digest }}
+
+    steps:
+      - name: Record PR body for the synthetic repository
+        id: validate
+        shell: bash
+        run: |
+          digest="$(jq -j '.pull_request.body // ""' "$GITHUB_EVENT_PATH" | sha256sum | cut -d ' ' -f1)"
+          echo "body_digest=$digest" >> "$GITHUB_OUTPUT"
+
+  backend:
+    name: Backend · Build, Tests & Coverage
+    runs-on: ubuntu-latest
+    needs: [classify-changes, pr-ci-reuse]
+    if: &run_full_checks >-
+      !cancelled() && needs['classify-changes'].result == 'success' &&
+      needs['classify-changes'].outputs.ci_path == 'full' &&
+      !(needs['pr-ci-reuse'].result == 'success' &&
+      needs['pr-ci-reuse'].outputs.source_run != '' &&
+      needs['pr-ci-reuse'].outputs.source_attempt != '' &&
+      needs['pr-ci-reuse'].outputs.snapshot == needs['classify-changes'].outputs.snapshot)
+
+    steps:
+      - name: Run synthetic prerequisite
+        run: echo "Controlled synthetic prerequisite"
+
+  frontend:
+    name: Frontend · Build & Checks
+    runs-on: ubuntu-latest
+    needs: [classify-changes, pr-ci-reuse]
+    if: *run_full_checks
+
+    steps:
+      - name: Run synthetic prerequisite
+        run: echo "Controlled synthetic prerequisite"
+
+  docker-build:
+    name: Full stack · Containers & E2E
+    runs-on: ubuntu-latest
+    needs:
+      - classify-changes
+      - backend
+      - frontend
+      - post-merge-e2e-reuse
+    if: >-
+      !cancelled() && needs['classify-changes'].result == 'success' &&
+      needs.backend.result == 'success' && needs.frontend.result == 'success' &&
+      needs['classify-changes'].outputs.ci_path == 'full' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' &&
+         !(needs['post-merge-e2e-reuse'].result == 'success' &&
+           needs['post-merge-e2e-reuse'].outputs.verified == 'true' &&
+           needs['post-merge-e2e-reuse'].outputs.ref == github.ref &&
+           needs['post-merge-e2e-reuse'].outputs.before == github.event.before &&
+           needs['post-merge-e2e-reuse'].outputs.after == github.sha &&
+           needs['post-merge-e2e-reuse'].outputs.activity_id != '' &&
+           needs['post-merge-e2e-reuse'].outputs.pr != '' &&
+           needs['post-merge-e2e-reuse'].outputs.source_run != '' &&
+           needs['post-merge-e2e-reuse'].outputs.source_attempt != '' &&
+           needs['post-merge-e2e-reuse'].outputs.tree != '')))
+
+    steps: &full_stack_steps
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Identify the PR E2E tree
+        id: pr-e2e-tree
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          checkout="$(git rev-parse 'HEAD^{commit}')" || exit 0
+          tree="$(git rev-parse 'HEAD^{tree}')" || exit 0
+          [[ "$checkout" == "$GITHUB_SHA" && "$checkout" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          [[ "$GITHUB_REPOSITORY_ID" =~ ^[1-9][0-9]*$ && "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || exit 0
+          [[ "$PR_BASE" =~ ^[A-Za-z0-9._/-]+$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 0
+          printf 'identity=%s %s %s %s %s %s\n' "$GITHUB_REPOSITORY_ID" "$PR_NUMBER" "$PR_BASE" "$PR_HEAD" "$checkout" "$tree" >> "$GITHUB_OUTPUT"
+
+      - name: PR E2E tree v1 ${{ steps.pr-e2e-tree.outputs.identity }}
+        if: steps.pr-e2e-tree.outputs.identity != ''
+        run: echo "PR E2E checkout recorded."
+
+      - name: Run synthetic full-stack E2E
+        run: echo "Synthetic E2E for routing qualification"
+
+  docker-build-pr:
+    name: Full stack · Containers & E2E (PR)
+    runs-on: ubuntu-latest
+    needs:
+      - classify-changes
+      - frontend
+    if: >-
+      !cancelled() && needs['classify-changes'].result == 'success' &&
+      needs.frontend.result == 'success' &&
+      needs['classify-changes'].outputs.ci_path == 'full' && github.event_name == 'pull_request'
+    steps: *full_stack_steps
+
+  ci-gate:
+    runs-on: ubuntu-latest
+    needs:
+      - classify-changes
+      - docs-validation
+      - backend
+      - frontend
+      - docker-build-pr
+      - docker-build
+      - agent-assets-validation
+      - pr-workflow-validation
+      - pr-ci-reuse
+      - post-merge-e2e-reuse
+    if: always()
+    concurrency:
+      group: ci-gate-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+      queue: max
+      cancel-in-progress: false
+
+    steps:
+      - name: Reject cancelled CI
+        if: cancelled()
+        run: exit 1
+
+      - name: Validate selected CI path
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CLASSIFIER_RESULT: ${{ needs['classify-changes'].result }}
+          CI_PATH: ${{ needs['classify-changes'].outputs.ci_path }}
+          CI_SNAPSHOT: ${{ needs['classify-changes'].outputs.snapshot }}
+          REUSE_RESULT: ${{ needs['pr-ci-reuse'].result }}
+          REUSE_SNAPSHOT: ${{ needs['pr-ci-reuse'].outputs.snapshot }}
+          SOURCE_RUN: ${{ needs['pr-ci-reuse'].outputs.source_run }}
+          SOURCE_ATTEMPT: ${{ needs['pr-ci-reuse'].outputs.source_attempt }}
+          REUSE_REASON: ${{ needs['pr-ci-reuse'].outputs.reason }}
+          POST_MERGE_REUSE_RESULT: ${{ needs['post-merge-e2e-reuse'].result }}
+          POST_MERGE_VERIFIED: ${{ needs['post-merge-e2e-reuse'].outputs.verified }}
+          POST_MERGE_REF: ${{ needs['post-merge-e2e-reuse'].outputs.ref }}
+          POST_MERGE_BEFORE: ${{ needs['post-merge-e2e-reuse'].outputs.before }}
+          POST_MERGE_AFTER: ${{ needs['post-merge-e2e-reuse'].outputs.after }}
+          POST_MERGE_ACTIVITY_ID: ${{ needs['post-merge-e2e-reuse'].outputs.activity_id }}
+          POST_MERGE_PR: ${{ needs['post-merge-e2e-reuse'].outputs.pr }}
+          POST_MERGE_SOURCE_RUN: ${{ needs['post-merge-e2e-reuse'].outputs.source_run }}
+          POST_MERGE_SOURCE_ATTEMPT: ${{ needs['post-merge-e2e-reuse'].outputs.source_attempt }}
+          POST_MERGE_TREE: ${{ needs['post-merge-e2e-reuse'].outputs.tree }}
+          POST_MERGE_REASON: ${{ needs['post-merge-e2e-reuse'].outputs.reason }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          DOCS_VALIDATION_RESULT: ${{ needs['docs-validation'].result }}
+          BACKEND_RESULT: ${{ needs.backend.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          PR_E2E_RESULT: ${{ needs['docker-build-pr'].result }}
+          PUSH_E2E_RESULT: ${{ needs['docker-build'].result }}
+          AGENT_ASSETS_VALIDATION_RESULT: ${{ needs['agent-assets-validation'].result }}
+          PR_WORKFLOW_VALIDATION_RESULT: ${{ needs['pr-workflow-validation'].result }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo "## CI gate"
+            echo "- Selected path: \`$CI_PATH\`"
+            echo "- classify-changes: \`$CLASSIFIER_RESULT\`"
+            echo "- docs-validation: \`$DOCS_VALIDATION_RESULT\`"
+            echo "- backend: \`$BACKEND_RESULT\`"
+            echo "- frontend: \`$FRONTEND_RESULT\`"
+            echo "- docker-build-pr: \`$PR_E2E_RESULT\`"
+            echo "- docker-build: \`$PUSH_E2E_RESULT\`"
+            echo "- agent-assets-validation: \`$AGENT_ASSETS_VALIDATION_RESULT\`"
+            echo "- pr-workflow-validation: \`$PR_WORKFLOW_VALIDATION_RESULT\`"
+            echo "- pr-ci-reuse: $REUSE_RESULT ${REUSE_REASON:+($REUSE_REASON)}"
+            echo "- post-merge-e2e-reuse: $POST_MERGE_REUSE_RESULT ${POST_MERGE_REASON:+($POST_MERGE_REASON)}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [[ "$CLASSIFIER_RESULT" != "success" ]]; then
+            echo "Changed-file classification did not succeed." >&2
+            exit 1
+          fi
+          if [[ "$AGENT_ASSETS_VALIDATION_RESULT" != "success" ]]; then
+            echo "Проверка agent assets не пройдена." >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$PR_WORKFLOW_VALIDATION_RESULT" != "success" ]]; then
+              echo "Проверка PR workflow не пройдена." >&2
+              exit 1
+            fi
+          elif [[ "$PR_WORKFLOW_VALIDATION_RESULT" != "skipped" ]]; then
+            echo "Проверка PR workflow должна быть пропущена вне pull_request." >&2
+            exit 1
+          fi
+
+          if [[ "$REUSE_RESULT" == "success" && -n "$SOURCE_RUN" && -n "$SOURCE_ATTEMPT" &&
+                "$REUSE_SNAPSHOT" == "$CI_SNAPSHOT" ]]; then
+            if [[ "$EVENT_NAME" != "pull_request" || ! "$CI_PATH" =~ ^(docs|full)$ ||
+                  ! "$CI_SNAPSHOT" =~ ^[0-9a-f]{64}$ ||
+                  ! "$SOURCE_RUN" =~ ^[1-9][0-9]*$ || ! "$SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]; then
+              echo "Invalid prior CI attempt proof." >&2
+              exit 1
+            fi
+            [[ "$DOCS_VALIDATION_RESULT" == "skipped" ]]
+            [[ "$BACKEND_RESULT" == "skipped" ]]
+            [[ "$FRONTEND_RESULT" == "skipped" ]]
+            [[ "$PR_E2E_RESULT" == "skipped" ]]
+            [[ "$PUSH_E2E_RESULT" == "skipped" ]]
+            echo "- Reused [run $SOURCE_RUN, attempt $SOURCE_ATTEMPT]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$SOURCE_RUN/attempts/$SOURCE_ATTEMPT)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          case "$CI_PATH" in
+            docs)
+              [[ "$DOCS_VALIDATION_RESULT" == "success" ]]
+              [[ "$BACKEND_RESULT" == "skipped" ]]
+              [[ "$FRONTEND_RESULT" == "skipped" ]]
+              [[ "$PR_E2E_RESULT" == "skipped" ]]
+              [[ "$PUSH_E2E_RESULT" == "skipped" ]]
+              ;;
+            full)
+              [[ "$DOCS_VALIDATION_RESULT" == "skipped" ]]
+              [[ "$BACKEND_RESULT" == "success" ]]
+              [[ "$FRONTEND_RESULT" == "success" ]]
+              case "$EVENT_NAME" in
+                pull_request)
+                  [[ "$PR_E2E_RESULT" == "success" ]]
+                  [[ "$PUSH_E2E_RESULT" == "skipped" ]]
+                  ;;
+                push)
+                  [[ "$PR_E2E_RESULT" == "skipped" ]]
+                  if [[ "$PUSH_E2E_RESULT" != "success" ]]; then
+                    [[ "$PUSH_E2E_RESULT" == "skipped" &&
+                       "$POST_MERGE_REUSE_RESULT" == "success" && "$POST_MERGE_VERIFIED" == "true" &&
+                       "$POST_MERGE_REF" == "$GITHUB_REF" && "$POST_MERGE_BEFORE" == "$PUSH_BEFORE" &&
+                       "$POST_MERGE_AFTER" == "$GITHUB_SHA" && "$POST_MERGE_TREE" =~ ^[0-9a-f]{40}$ &&
+                       "$POST_MERGE_ACTIVITY_ID" =~ ^[1-9][0-9]*$ && "$POST_MERGE_PR" =~ ^[1-9][0-9]*$ &&
+                       "$POST_MERGE_SOURCE_RUN" =~ ^[1-9][0-9]*$ && "$POST_MERGE_SOURCE_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+                    echo "- Reused full E2E for PR #$POST_MERGE_PR, tree $POST_MERGE_TREE, activity $POST_MERGE_ACTIVITY_ID from [run $POST_MERGE_SOURCE_RUN, attempt $POST_MERGE_SOURCE_ATTEMPT]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$POST_MERGE_SOURCE_RUN/attempts/$POST_MERGE_SOURCE_ATTEMPT)" >> "$GITHUB_STEP_SUMMARY"
+                  fi
+                  ;;
+                workflow_dispatch
+                  [[ "$PR_E2E_RESULT" == "skipped" ]]
+                  [[ "$PUSH_E2E_RESULT" == "success" ]]
+                  ;;
+                *)
+                  echo "Неподдерживаемое событие CI: $EVENT_NAME" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            *)
+              echo "Unknown CI path: $CI_PATH" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Check that validated pull request metadata is current
+        if: github.event_name == 'pull_request'
+        env:
+          BODY_DIGEST: ${{ needs['pr-workflow-validation'].outputs.body_digest }}
+        run: |
+          python3 - <<'PY'
+          from hashlib import sha256
+          import json
+          import os
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+
+          def revision(pr, merge):
+              return (pr["base"]["repo"]["id"], pr["number"], pr["head"]["sha"],
+                      pr["base"]["ref"], pr["base"]["sha"], merge)
+
+          try:
+              event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
+              expected = event["pull_request"]
+              repo = os.environ["GITHUB_REPOSITORY"]
+              number = int(expected["number"])
+              request = Request(f"https://api.github.com/repos/{repo}/pulls/{number}", headers={
+                  "Accept": "application/vnd.github+json",
+                  "Cache-Control": "no-cache",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+              with urlopen(request, timeout=15) as response:
+                  current = json.load(response)
+              if current["state"] != "open" or revision(current, current["merge_commit_sha"]) != (
+                  revision(expected, os.environ["GITHUB_SHA"])
+              ):
+                  raise SystemExit("Pull request snapshot changed or is unavailable.")
+              body = current["body"]
+              if body is not None and not isinstance(body, str):
+                  raise ValueError("Invalid pull request body")
+              if sha256((body or "").encode("utf-8")).hexdigest() != os.environ["BODY_DIGEST"]:
+                  raise SystemExit("Pull request description fingerprint mismatch.")
+              print("The validated pull request description is current.")
+          except (OSError, KeyError, TypeError, ValueError):
+              raise SystemExit("Unable to verify current pull request metadata.") from None
+          PY
