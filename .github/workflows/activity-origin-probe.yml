@@ -1,0 +1,26 @@
+name: Repository Activity origin probe
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  origin-probe:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Match repository activity to this ref update
+        shell: bash
+        run: |
+          before="$(jq -r .before "$GITHUB_EVENT_PATH")"
+          after="$(jq -r .after "$GITHUB_EVENT_PATH")"
+          for attempt in 1 2 3 4 5 6; do
+            rows="$(gh api --method GET "repos/$GITHUB_REPOSITORY/activity" -f "ref=$GITHUB_REF" -f time_period=day -F per_page=100)"
+            matches="$(jq -c --arg ref "$GITHUB_REF" --arg before "$before" --arg after "$after" '[.[] | select(.ref == $ref and .before == $before and .after == $after) | {id,ref,before,after,activity_type}]' <<< "$rows")"
+            printf 'attempt=%s activity=%s\n' "$attempt" "$matches"
+            if [[ "$(jq length <<< "$matches")" -gt 0 ]]; then
+              break
+            fi
+            sleep 3
+          done
