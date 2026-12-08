@@ -870,7 +870,7 @@ jobs:
                     echo "- Reused full E2E for PR #$POST_MERGE_PR, tree $POST_MERGE_TREE, activity $POST_MERGE_ACTIVITY_ID from [run $POST_MERGE_SOURCE_RUN, attempt $POST_MERGE_SOURCE_ATTEMPT]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$POST_MERGE_SOURCE_RUN/attempts/$POST_MERGE_SOURCE_ATTEMPT)" >> "$GITHUB_STEP_SUMMARY"
                   fi
                   ;;
-                workflow_dispatch
+                workflow_dispatch)
                   [[ "$PR_E2E_RESULT" == "skipped" ]]
                   [[ "$PUSH_E2E_RESULT" == "success" ]]
                   ;;
